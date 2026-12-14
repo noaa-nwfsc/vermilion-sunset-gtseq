@@ -1,0 +1,883 @@
+---
+title: "VMSURF GT-seq Processing, QA/QC, & Species ID Pipeline"
+author: "Anita Wray"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+params:
+  # ============================================================================
+  # ANNUAL CONFIGURATION PARAMETERS (Update these once per year)
+  # ============================================================================
+  dry_run: true  # Set to `false` to write output CSVs, XLSX files, and PDFs to disk
+  base_dir: "~/Desktop/VermilionRF/VMSURF Species ID"
+  run_tag: "12_2026"
+
+  # Step 1: Genotype Inputs
+  prev_genotypes_csv: "input_genotypes/genotypes_combined_10_2025.csv"
+  new_genotypes_csv: "input_genotypes/RF_Prod042026_SNP_Genotypes.csv"
+
+  # Step 2: Rubias & PCA Reference Inputs (Static unless directory changes)
+  common_loci_rds: "rubias_inputs/rf_GTseq_common_loci.RDS"
+  rubias_ref_rds: "rubias_inputs/rf_reference_df_sans_SVH_avec_bocac_and_rebs.RDS"
+  pca_panel_genind_rds: "rubias_inputs/rf_panel_GTseq_genind_common_loci_sans_shite_hybrids_avec_bocac_and_rebs.RDS"
+  otro_spp_rds: "rubias_inputs/2022-03-29_otro_spp._included_plates.RDS"
+  non_verm_csv: "metadata/non-verm-species.csv"
+
+  # Step 3: Downstream STRUCTURE & NewHybrids Inputs
+  structure_csv: "structure_results/k2_R10_06_2026.csv"
+  newhybrids_csv: "newhybrids/ver_sun_w_hybrids/PofZ_results_5_12_25.csv"
+
+  # Step 4: Master Metadata & Annual Note-Tagging Parameters
+  master_meta_xlsx: "metadata/H&L-WCGBTS Combined_Vermilion RF Finclip Metadata_SK_052926_AW.xlsx"
+  note_date_stamp: "AW 06/26"
+  new_trawl_plates: !r c("TRAWL29", "TRAWL30")
+  new_hl_plate_start: 366
+  new_hl_plate_end: 388
+
+  # Step 5: Optional Mapping Shapefiles
+  eez_shapefile_dir: "metadata/shapefiles/EEZ_land_union_v3_202003"
+  eez_shapefile_name: "EEZ_Land_v3_202030.shp"
+---
+
+# Script Summary
+
+This unified pipeline consolidates the active annual workflow into five sequential stages:
+
+**Step 1.** Merges new raw GT-seq genotyping runs with historical genotypes, generates QA/QC plots, and filters samples by >10,000$ on-target reads and >75% genotyping rate.
+**Step 2.** Converts quality-filtered genotypes into `genind` and `rubias` formats, runs `infer_mixture()` against the reference baseline, flags low Z-score outliers (Z < -10), and generates diagnostic PCAs for both flagged and passing samples.
+**Steps 3–5.** Merges Rubias, STRUCTURE, and NewHybrids outputs, reconciles them with the master metadata sheet, applies QA/QC and Z-flag notes, logs field-vs-genetic ID discrepancies, and plots sample distributions.
+
+---
+
+# Setup & Libraries
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+knitr::opts_knit$set(root.dir = params$base_dir)
+```
+
+```{r libraries_and_helpers}
+packages <- c(
+  "tidyverse", "readxl", "writexl", "data.table",
+  "adegenet", "rubias", "ggrepel",
+  "sf", "rnaturalearth", "maps", "tools"
+)
+
+installed_packages <- packages %in% rownames(installed.packages())
+if (any(!installed_packages)) {
+  install.packages(packages[!installed_packages])
+}
+invisible(lapply(packages, library, character.only = TRUE))
+
+options(scipen = 999)
+
+# Report Dry-Run Mode Status
+if (isTRUE(params$dry_run)) {
+  message("==================================================================")
+  message("DRY-RUN MODE ACTIVE: No CSV, XLSX, or PDF files will be written.")
+  message("Set `dry_run: false` in the YAML header to save outputs to disk.")
+  message("==================================================================")
+}
+
+# Dry-run safe file writers
+safe_write_csv <- function(df, path, use_readr = FALSE) {
+  if (isTRUE(params$dry_run)) {
+    message(sprintf("[DRY-RUN] Would write %d rows x %d cols -> %s", nrow(df), ncol(df), path))
+  } else {
+    if (use_readr) {
+      readr::write_csv(df, file = path)
+    } else {
+      write.csv(df, file = path, row.names = FALSE)
+    }
+    message(sprintf("[SAVED] %s", path))
+  }
+}
+
+safe_write_xlsx <- function(df, path) {
+  if (isTRUE(params$dry_run)) {
+    message(sprintf("[DRY-RUN] Would write Excel (%d rows x %d cols) -> %s", nrow(df), ncol(df), path))
+  } else {
+    writexl::write_xlsx(df, path = path)
+    message(sprintf("[SAVED] %s", path))
+  }
+}
+
+safe_open_pdf <- function(path, width = 7, height = 6) {
+  if (isTRUE(params$dry_run)) {
+    message(sprintf("[DRY-RUN] Would export PDF (printing plots inline instead) -> %s", path))
+  } else {
+    pdf(file = path, width = width, height = height)
+  }
+}
+
+safe_close_pdf <- function(path) {
+  if (!isTRUE(params$dry_run)) {
+    dev.off()
+    message(sprintf("[SAVED] %s", path))
+  }
+}
+
+# Define current year's plates globally for downstream filtering & tagging
+current_year_plates <- c(
+  params$new_trawl_plates,
+  paste0("HL", params$new_hl_plate_start:params$new_hl_plate_end)
+)
+
+# Check if downstream STRUCTURE and NewHybrids files exist yet (for two-stage knitting)
+post_clustering_ready <- file.exists(file.path(params$base_dir, params$structure_csv)) &&
+  file.exists(file.path(params$base_dir, params$newhybrids_csv))
+```
+
+---
+
+# Step 1: Merge, Summarize, and Filter Raw Genotypes
+
+This step appends the latest GT-seq production run to the historical genotype database, visualizes read depth and genotyping success, and splits samples into passing (`QF_genotypes`) and failing (`QAQC`, retaining blank/control wells) cohorts.
+
+```{r step1_merge_genotypes}
+# 1. Load historical genotypes
+original_samples <- read.csv(params$prev_genotypes_csv) %>%
+  select(-any_of("X"))
+
+samples_new <- read.csv(params$new_genotypes_csv) %>%
+  mutate(
+    Sample_clean = str_trim(gsub("_R1", "", Sample)),
+    sample_ID    = str_trim(sub(".*_([^_]+)$", "\\1", Sample_clean)),
+    Plate        = coalesce(
+      str_extract(Sample_clean, "(?i)(HL|TRAWL)-?\\d+"),
+      str_split_i(Sample_clean, "_", 5)
+    ) %>%
+      str_remove_all("-") %>%
+      toupper() %>%
+      str_trim()
+  ) %>%
+  select(-Sample, -Sample_clean)
+
+if (any(is.na(samples_new$Plate) | samples_new$Plate == "")) {
+  missing_plates <- samples_new %>%
+    filter(is.na(Plate) | Plate == "") %>%
+    pull(sample_ID)
+  warning(
+    "Some new samples had unrecognized Plate IDs: ",
+    paste(head(missing_plates, 10), collapse = ", ")
+  )
+}
+
+
+# Verify column alignment before binding
+stopifnot(all(colnames(original_samples) %in% colnames(samples_new)))
+
+combined_genotypes <- bind_rows(original_samples, samples_new)
+
+# Check for accidental duplicate sample IDs (excluding expected blank/control labels)
+dup_genotypes <- combined_genotypes %>%
+  filter(!toupper(sample_ID) %in% c("X", "BLANK", "NTC")) %>%
+  group_by(sample_ID) %>%
+  filter(n() > 1)
+
+if (nrow(dup_genotypes) > 0) {
+  warning("Duplicate sample_IDs detected in combined_genotypes! Inspect `dup_genotypes`.")
+}
+```
+
+### Step 1A: Sequencing QA/QC Visualizations & Summary Metrics
+
+```{r step1_qc_plots, fig.width=9, fig.height=6}
+cat(sprintf(
+  "New Run Passing Both Thresholds (>=10k On-Target Reads & >=75%% GT): %d / %d (%.1f%%)\n",
+  sum(samples_new$X.GT >= 75 & samples_new$On.Target.Reads >= 10000, na.rm = TRUE),
+  nrow(samples_new),
+  100 * mean(samples_new$X.GT >= 75 & samples_new$On.Target.Reads >= 10000, na.rm = TRUE)
+))
+
+cat(sprintf(
+  "Cumulative Dataset Passing Both Thresholds: %d / %d (%.1f%%)\n",
+  sum(combined_genotypes$X.GT >= 75 & combined_genotypes$On.Target.Reads >= 10000, na.rm = TRUE),
+  nrow(combined_genotypes),
+  100 * mean(combined_genotypes$X.GT >= 75 & combined_genotypes$On.Target.Reads >= 10000, na.rm = TRUE)
+))
+
+# Plot 1: On-Target Reads Histogram
+ggplot(combined_genotypes, aes(x = On.Target.Reads)) +
+  geom_histogram(bins = 50, fill = "steelblue", color = "white") +
+  geom_vline(xintercept = 10000, color = "red", linetype = "dashed") +
+  theme_bw() +
+  labs(title = "Distribution of On-Target Read Count (All Runs)", x = "On-Target Reads")
+
+# Plot 2: Genotyping Rate Histogram
+ggplot(combined_genotypes, aes(x = X.GT)) +
+  geom_histogram(bins = 50, fill = "steelblue", color = "white") +
+  geom_vline(xintercept = 75, color = "red", linetype = "dashed") +
+  theme_bw() +
+  labs(title = "Percentage of Loci Genotyped (All Runs)", x = "% Genotyped")
+
+# Plot 3: Plate-level QA/QC for New Samples (On-Target Reads vs % GT)
+ggplot(samples_new, aes(x = On.Target.Reads, y = X.GT, col = Plate)) +
+  annotate("rect", xmin = 10000, xmax = Inf, ymin = 75, ymax = Inf, fill = "green", alpha = 0.1) +
+  geom_point(pch = 1) +
+  facet_wrap(~Plate) +
+  theme_classic() +
+  theme(legend.position = "none") +
+  labs(title = "New Run QA/QC by Plate: Reads vs. Genotyping Rate", y = "% Genotyped")
+
+# Plot 4: Plate-level Contamination Check (IFI vs % GT)
+ggplot(samples_new, aes(x = IFI, y = X.GT, col = Plate)) +
+  annotate("rect", xmin = -Inf, xmax = 10, ymin = 75, ymax = Inf, fill = "green", alpha = 0.1) +
+  geom_point(pch = 1) +
+  facet_wrap(~Plate) +
+  theme_classic() +
+  theme(legend.position = "none") +
+  labs(title = "New Run Contamination Check by Plate: IFI vs. Genotyping Rate", y = "% Genotyped")
+```
+
+### Step 1B: Export Filtered Genotype Files
+
+```{r step1_export}
+successful_samples <- combined_genotypes %>%
+  filter(X.GT >= 75 & On.Target.Reads >= 10000)
+
+# Retain all non-passing samples (including blank/control wells) in failed_samples
+failed_samples <- combined_genotypes %>%
+  filter(is.na(X.GT) | is.na(On.Target.Reads) | X.GT < 75 | On.Target.Reads < 10000)
+
+qf_xlsx_path <- sprintf("QF_genotypes/successful_samples_%s.xlsx", params$run_tag)
+
+safe_write_csv(combined_genotypes, sprintf("input_genotypes/genotypes_combined_%s.csv", params$run_tag))
+safe_write_csv(successful_samples, sprintf("QF_genotypes/successful_samples_%s.csv", params$run_tag))
+safe_write_xlsx(successful_samples, qf_xlsx_path)
+safe_write_csv(failed_samples, sprintf("QAQC/failed_samples_%s.csv", params$run_tag))
+```
+
+---
+
+# Step 2: Rubias Species Assignment & Diagnostic PCAs
+
+This step uses the quality-filtered genotypes (preserving `"0"` vs `"00"` allele formatting), runs `rubias::infer_mixture()` against the rockfish reference baseline, flags outliers with $Z < -10$, and generates diagnostic PCAs comparing flagged and passing individuals against the reference panel.
+
+### Step 2A: Format Genotypes & Run Rubias Mixture Assignment
+
+```{r step2_rubias_assignment}
+# In dry-run mode, use `successful_samples` in memory (mirroring read_excel formatting);
+# in live mode, read from the exported .xlsx file to guarantee identical allele string behavior.
+if (isTRUE(params$dry_run)) {
+  rf_GTs_QF <- successful_samples %>%
+    mutate(across(everything(), as.character)) %>%
+    mutate(across(c(Raw.Reads, On.Target.Reads, X.On.Target, X.GT, IFI), as.numeric)) %>%
+    rename_with(~ gsub(".", "_", .x, fixed = TRUE))
+} else {
+  rf_GTs_QF <- read_excel(path = qf_xlsx_path) %>%
+    rename_with(~ gsub(".", "_", .x, fixed = TRUE))
+}
+
+colnames(rf_GTs_QF)[3:6] <- c("Raw Reads", "On-Target Reads", "% On-Target", "% GT")
+
+# Remove known non-target control species (e.g., bocaccio/rougheye test samples)
+non_verm <- read.csv(params$non_verm_csv, header = FALSE)
+rf_GTs_QF <- rf_GTs_QF[!rf_GTs_QF$sample_ID %in% non_verm$V1, ]
+
+# Prepare metadata columns for genind conversion
+drop_col <- c("sample_ID", "Plate", "Raw Reads", "On-Target Reads", "% On-Target", "% GT", "IFI")
+
+rf_GTs_cols <- rf_GTs_QF %>%
+  select(sample_ID, Plate) %>%
+  mutate(
+    pop = NA_character_,
+    Sample_ID = as.character(sample_ID)
+  )
+
+# Convert to genind object (drops invariant/unscored markers like SebC_36504 automatically)
+rf_GTs_genind <- df2genind(
+  rf_GTs_QF %>% select(-all_of(drop_col)),
+  NA.char = "0", ploidy = 2, sep = "",
+  pop = rf_GTs_cols$pop, ind.names = rf_GTs_cols$sample_ID
+)
+
+# Convert genind back to two-column-per-locus dataframe required by rubias
+rf_GTs_df <- genind2df(rf_GTs_genind, oneColPerAll = TRUE, sep = "") %>%
+  rownames_to_column(var = "indiv") %>%
+  rename(repunit = pop) %>%
+  add_column(sample_type = "mixture", .before = "indiv") %>%
+  mutate(
+    sample_type = as.character(sample_type),
+    repunit = as.character(repunit)
+  ) %>%
+  left_join(
+    rf_GTs_cols %>% select(indiv = Sample_ID, collection = Plate),
+    by = "indiv"
+  ) %>%
+  relocate(collection, .after = "repunit") %>%
+  mutate(across(where(is.character), ~ na_if(., "NA")))
+
+# Load and harmonize reference baseline locus column names
+rf_reference_df_sans_SVH <- readRDS(file = params$rubias_ref_rds) %>%
+  rename_with(~ gsub(".", "_", .x, fixed = TRUE)) %>%
+  rename_with(~ gsub("_1", ".1", .x, fixed = TRUE)) %>%
+  rename_with(~ gsub("_2", ".2", .x, fixed = TRUE)) %>%
+  rename_with(~ gsub("SebC.1", "SebC_1", .x, fixed = TRUE)) %>%
+  rename_with(~ gsub("SV.1", "SV_1", .x, fixed = TRUE)) %>%
+  rename_with(~ gsub("SebC.2", "SebC_2", .x, fixed = TRUE)) %>%
+  rename_with(~ gsub("SV.2", "SV_2", .x, fixed = TRUE)) %>%
+  rename_with(~ gsub("Sni_scaffold.1287_bp76223_76379.1", "Sni_scaffold_1287_bp76223_76379_1", .x, fixed = TRUE)) %>%
+  rename_with(~ gsub("Sni_scaffold.1287_bp76223_76379.2", "Sni_scaffold_1287_bp76223_76379_2", .x, fixed = TRUE)) %>%
+  rename_with(~ gsub("Sni_scaffold_931_BP109316.109356.109540.1", "Sni_scaffold_931_BP109316_109356_109540_1", .x, fixed = TRUE)) %>%
+  rename_with(~ gsub("Sni_scaffold_931_BP109316.109356.109540.2", "Sni_scaffold_931_BP109316_109356_109540_2", .x, fixed = TRUE))
+
+# Align column order between mixture and reference
+reorder_idx <- match(colnames(rf_GTs_df), colnames(rf_reference_df_sans_SVH))
+rf_reference_df_sans_SVH <- rf_reference_df_sans_SVH[, reorder_idx]
+
+
+if (any(is.na(rf_GTs_df$collection) | rf_GTs_df$collection == "")) {
+  missing_coll_ids <- rf_GTs_df %>%
+    filter(is.na(collection) | collection == "") %>%
+    pull(indiv)
+  message(
+    "Note: Assigning 'UNKNOWN_PLATE' to ", length(missing_coll_ids),
+    " sample(s) missing Plate info: ",
+    paste(head(missing_coll_ids, 10), collapse = ", ")
+  )
+  rf_GTs_df <- rf_GTs_df %>%
+    mutate(collection = if_else(is.na(collection) | collection == "", "UNKNOWN_PLATE", collection))
+}
+
+stopifnot(!any(is.na(rf_GTs_df$collection)))
+
+# Run Rubias mixture inference
+rf_mix_est <- infer_mixture(
+  reference = rf_reference_df_sans_SVH,
+  mixture = rf_GTs_df,
+  gen_start_col = 5
+)
+
+rf_indiv_post <- rf_mix_est$indiv_posteriors
+
+# Summarize PofZ by reporting unit (species) and extract single top assignment per sample
+rf_most_likely_repunit <- rf_indiv_post %>%
+  group_by(indiv, repunit) %>%
+  mutate(rep_pofz = sum(PofZ)) %>%
+  ungroup() %>%
+  relocate(rep_pofz, .after = repunit) %>%
+  group_by(indiv) %>%
+  slice_max(order_by = tibble(rep_pofz, PofZ), n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+# Combine Rubias assignments with GT-seq metrics and flag Z-score < -10 outliers
+rf_most_likely_repunit_GTseq_data <- left_join(
+  rf_GTs_QF %>% select("sample_ID", "Raw Reads", "On-Target Reads", "% On-Target", "% GT", "IFI", "Plate"),
+  rf_most_likely_repunit %>%
+    rename(sample_ID = indiv) %>%
+    mutate(Z_flag = if_else(z_score < -10, TRUE, FALSE)),
+  by = "sample_ID"
+)
+
+# Export all Rubias results and Z-flagged subset
+rubias_all_out_path <- sprintf("assignment_output/QF_Data/rf_most_likely_repunit_GTseq_data_boc_rebs_ref_%s.csv", params$run_tag)
+rubias_flag_out_path <- sprintf("assignment_output/QF_Data/rf_most_likely_repunit_GTseq_data_flagged_boc_rebs_ref_%s.csv", params$run_tag)
+
+safe_write_csv(rf_most_likely_repunit_GTseq_data, rubias_all_out_path, use_readr = TRUE)
+safe_write_csv(rf_most_likely_repunit_GTseq_data %>% filter(Z_flag == TRUE), rubias_flag_out_path, use_readr = TRUE)
+
+good_samples <- rf_most_likely_repunit_GTseq_data %>% filter(Z_flag == FALSE)
+table(good_samples$Plate)
+table(good_samples$repunit)
+
+rf_flagged_inds <- rf_most_likely_repunit_GTseq_data %>%
+  filter(Z_flag == TRUE) %>%
+  pull(sample_ID)
+```
+
+### Step 2B: Diagnostic PCAs (Flagged Outliers & Passing Samples vs. Panel)
+
+```{r step2_pca_plots, fig.width=8, fig.height=6}
+otro_rf_spp_sample_ID <- readRDS(file = params$otro_spp_rds)
+rf_GTseq_panel_genind <- readRDS(file = params$pca_panel_genind_rds)
+common_loci <- readRDS(file = params$common_loci_rds)
+
+# Subset mixture genind to common loci for PCA compatibility with reference panel
+rf_GTs_genind_common <- rf_GTs_genind[loc = common_loci]
+
+rf_flagged_genind <- rf_GTs_genind_common[rf_flagged_inds, ]
+rf_flagged_panel_genind <- repool(
+  rf_GTseq_panel_genind,
+  rf_flagged_genind[!row.names(rf_flagged_genind@tab) %in% otro_rf_spp_sample_ID]
+)
+
+rf_QF_panel_genind <- repool(
+  rf_GTseq_panel_genind,
+  rf_GTs_genind_common[!row.names(rf_GTs_genind_common@tab) %in% rf_flagged_inds]
+)
+
+# Color palettes
+species_colors <- c(
+  "sunset" = "#ff7f00", "vermilion" = "#61599d", "sun_verm_hybrid" = "#1f78b4",
+  "canary" = "#b2df8a", "bocaccio" = "#FFCC00", "rebs" = "#e31a1c"
+)
+species_colors_w_flagged <- c(species_colors, "flagged" = "black")
+
+pop_colors <- c(
+  "S" = "#ff7f00", "V-A" = "#a6cee3", "V-B" = "#33a02c", "V-C" = "#cab2d6",
+  "SVH" = "#1f78b4", "C" = "#b2df8a", "B" = "#FFCC00", "R" = "#e31a1c"
+)
+pop_colors_w_flagged <- c(pop_colors, "F" = "black")
+
+# --- 1. PCA of Flagged Individuals + Reference Panel ---
+rf_flagged_panel_GTs_scaled <- scaleGen(rf_flagged_panel_genind, NA.method = "mean")
+rf_flagged_panel_GTs_pca <- dudi.pca(rf_flagged_panel_GTs_scaled, cent = FALSE, scale = FALSE, scannf = FALSE, nf = 10)
+rf_flagged_panel_eig <- round((rf_flagged_panel_GTs_pca$eig / sum(rf_flagged_panel_GTs_pca$eig)) * 100, 2)
+
+rf_flagged_panel_pcscores <- as.data.frame(rf_flagged_panel_GTs_pca$li) %>%
+  rownames_to_column(var = "sample_id")
+
+panel_meta <- tibble(
+  sample_id = indNames(rf_flagged_panel_genind),
+  species = na_if(as.character(pop(rf_flagged_panel_genind)), "NA")
+)
+
+ref_collections <- rf_reference_df_sans_SVH %>%
+  select(sample_id = indiv, collection) %>%
+  mutate(collection = na_if(collection, "NA")) %>%
+  bind_rows(tibble(sample_id = "VM-536", collection = "SVH"))
+
+rf_flagged_panel_species <- merge(panel_meta, ref_collections)
+
+rf_flagged_panel_pcscores <- merge(rf_flagged_panel_pcscores, rf_flagged_panel_species, all = TRUE) %>%
+  mutate(
+    species = factor(coalesce(species, "flagged"),
+                     levels = c("flagged", "sunset", "vermilion", "sun_verm_hybrid", "canary", "bocaccio", "rebs")),
+    collection = factor(coalesce(collection, "F"),
+                        levels = c("F", "S", "V-A", "V-B", "V-C", "SVH", "C", "B", "R"))
+  )
+
+# Identify current year's sample IDs for targeted labeling
+current_year_sample_ids <- rf_GTs_cols %>%
+  filter(Plate %in% current_year_plates) %>%
+  pull(sample_ID)
+
+# Export Labeled Flagged PCA PDF (All Runs)
+pdf_flag_labeled <- sprintf("assignment_output/QF_PCAs/flagged_individuals_with_panel_PCA_boc_rebs_ref_%s.pdf", params$run_tag)
+safe_open_pdf(pdf_flag_labeled)
+print(
+  ggplot(rf_flagged_panel_pcscores, aes(Axis1, Axis2)) +
+    geom_point(aes(col = species, shape = species)) +
+    scale_shape_manual(values = 1:nlevels(rf_flagged_panel_pcscores$species)) +
+    xlab(paste0("PC1 (", rf_flagged_panel_eig[1], "%)")) +
+    ylab(paste0("PC2 (", rf_flagged_panel_eig[2], "%)")) +
+    theme_grey(base_size = 10) +
+    geom_text_repel(
+      data = subset(rf_flagged_panel_pcscores, sample_id %in% rf_flagged_inds & sample_id %in% current_year_sample_ids),
+      aes(label = sample_id), size = 2, max.overlaps = 100, force = 4
+    ) +
+    ggtitle("Flagged individuals with panel (Current Run Labeled)") +
+    scale_color_manual(values = species_colors_w_flagged)
+)
+print(
+  ggplot(rf_flagged_panel_pcscores, aes(Axis1, Axis3)) +
+    geom_point(aes(col = collection, shape = collection)) +
+    scale_shape_manual(values = 1:nlevels(rf_flagged_panel_pcscores$collection)) +
+    xlab(paste0("PC1 (", rf_flagged_panel_eig[1], "%)")) +
+    ylab(paste0("PC3 (", rf_flagged_panel_eig[3], "%)")) +
+    theme_grey(base_size = 10) +
+    geom_text_repel(
+      data = subset(rf_flagged_panel_pcscores, sample_id %in% rf_flagged_inds & sample_id %in% current_year_sample_ids),
+      aes(label = sample_id), size = 2, max.overlaps = 100, force = 4
+    ) +
+    ggtitle("Flagged individuals with panel (Current Run Labeled)") +
+    scale_color_manual(values = pop_colors_w_flagged)
+)
+safe_close_pdf(pdf_flag_labeled)
+
+# Export Unlabeled Flagged PCA PDF
+pdf_flag_unlabeled <- sprintf("assignment_output/QF_PCAs/flagged_individuals_with_panel_unlabeled_PCA_boc_rebs_ref_%s.pdf", params$run_tag)
+safe_open_pdf(pdf_flag_unlabeled)
+print(
+  ggplot(rf_flagged_panel_pcscores, aes(Axis1, Axis2)) +
+    geom_point(aes(col = species, shape = species)) +
+    scale_shape_manual(values = 1:nlevels(rf_flagged_panel_pcscores$species)) +
+    xlab(paste0("PC1 (", rf_flagged_panel_eig[1], "%)")) +
+    ylab(paste0("PC2 (", rf_flagged_panel_eig[2], "%)")) +
+    theme_grey(base_size = 10) +
+    ggtitle("Flagged individuals with panel") +
+    scale_color_manual(values = species_colors_w_flagged)
+)
+print(
+  ggplot(rf_flagged_panel_pcscores, aes(Axis1, Axis3)) +
+    geom_point(aes(col = collection, shape = collection)) +
+    scale_shape_manual(values = 1:nlevels(rf_flagged_panel_pcscores$collection)) +
+    xlab(paste0("PC1 (", rf_flagged_panel_eig[1], "%)")) +
+    ylab(paste0("PC3 (", rf_flagged_panel_eig[3], "%)")) +
+    theme_grey(base_size = 10) +
+    ggtitle("Flagged individuals with panel") +
+    scale_color_manual(values = pop_colors_w_flagged)
+)
+safe_close_pdf(pdf_flag_unlabeled)
+
+# --- 2. PCA of Passing QF Individuals + Reference Panel ---
+rf_QF_panel_GTs_scaled <- scaleGen(rf_QF_panel_genind, NA.method = "mean")
+rf_QF_panel_GTs_pca <- dudi.pca(rf_QF_panel_GTs_scaled, cent = FALSE, scale = FALSE, scannf = FALSE, nf = 10)
+rf_QF_panel_eig <- round((rf_QF_panel_GTs_pca$eig / sum(rf_QF_panel_GTs_pca$eig)) * 100, 2)
+
+rf_QF_panel_pcscores <- as.data.frame(rf_QF_panel_GTs_pca$li) %>%
+  rownames_to_column(var = "sample_id")
+
+rf_QF_panel_species <- full_join(
+  rf_most_likely_repunit %>%
+    filter(!indiv %in% rf_flagged_inds) %>%
+    select(sample_id = indiv, species = repunit, collection) %>%
+    mutate(assignment = "rubias"),
+  rf_flagged_panel_species %>%
+    filter(sample_id %in% indNames(rf_GTseq_panel_genind)) %>%
+    mutate(assignment = "panel")
+)
+
+rf_QF_panel_pcscores <- merge(rf_QF_panel_pcscores, rf_QF_panel_species, all = TRUE) %>%
+  mutate(
+    species = factor(species, levels = c("sunset", "vermilion", "sun_verm_hybrid", "canary", "bocaccio", "rebs")),
+    collection = factor(collection, levels = c("S", "V-A", "V-B", "V-C", "SVH", "C", "B", "R")),
+    assignment = factor(assignment, levels = c("panel", "rubias"))
+  )
+
+pdf_qf_panel <- sprintf("assignment_output/QF_PCAs/QF_individuals_with_panel_PCA_boc_rebs_ref_%s.pdf", params$run_tag)
+safe_open_pdf(pdf_qf_panel)
+print(
+  ggplot(rf_QF_panel_pcscores, aes(Axis1, Axis2)) +
+    geom_point(aes(col = species, shape = assignment)) +
+    scale_shape_manual(values = 1:nlevels(rf_QF_panel_pcscores$assignment)) +
+    xlab(paste0("PC1 (", rf_QF_panel_eig[1], "%)")) +
+    ylab(paste0("PC2 (", rf_QF_panel_eig[2], "%)")) +
+    theme_grey(base_size = 10) +
+    ggtitle("QF individuals with panel") +
+    scale_color_manual(values = species_colors)
+)
+print(
+  ggplot(rf_QF_panel_pcscores, aes(Axis1, Axis3)) +
+    geom_point(aes(col = collection, shape = assignment)) +
+    scale_shape_manual(values = 1:nlevels(rf_QF_panel_pcscores$assignment)) +
+    xlab(paste0("PC1 (", rf_QF_panel_eig[1], "%)")) +
+    ylab(paste0("PC3 (", rf_QF_panel_eig[3], "%)")) +
+    theme_grey(base_size = 10) +
+    ggtitle("QF individuals with panel") +
+    scale_color_manual(values = pop_colors)
+)
+safe_close_pdf(pdf_qf_panel)
+
+# --- 3. Inline Summary PCAs (Current Year's Plates Only) ---
+ggplot(rf_flagged_panel_pcscores %>% filter(sample_id %in% current_year_sample_ids | collection != "F"), aes(Axis1, Axis2)) +
+  geom_point(aes(col = species, shape = species)) +
+  scale_shape_manual(values = 1:nlevels(rf_flagged_panel_pcscores$species)) +
+  xlab(paste0("PC1 (", rf_flagged_panel_eig[1], "%)")) +
+  ylab(paste0("PC2 (", rf_flagged_panel_eig[2], "%)")) +
+  theme_grey(base_size = 10) +
+  geom_text_repel(
+    data = subset(rf_flagged_panel_pcscores, sample_id %in% rf_flagged_inds & sample_id %in% current_year_sample_ids),
+    aes(label = sample_id), size = 2, max.overlaps = 100, force = 4
+  ) +
+  ggtitle("Flagged individuals with panel - Current Year Samples") +
+  scale_color_manual(values = species_colors_w_flagged)
+
+ggplot(rf_QF_panel_pcscores %>% filter(sample_id %in% current_year_sample_ids | assignment == "panel"), aes(Axis1, Axis2)) +
+  geom_point(aes(col = species, shape = assignment)) +
+  scale_shape_manual(values = 1:nlevels(rf_QF_panel_pcscores$assignment)) +
+  xlab(paste0("PC1 (", rf_QF_panel_eig[1], "%)")) +
+  ylab(paste0("PC2 (", rf_QF_panel_eig[2], "%)")) +
+  theme_grey(base_size = 10) +
+  ggtitle("QF individuals with panel - Current Year Samples") +
+  scale_color_manual(values = species_colors)
+```
+
+---
+
+# Step 3: Merge Rubias, STRUCTURE, & NewHybrids Results
+
+> **Two-Stage Knitting Guard:** Steps 3–5 automatically evaluate only when both `params$structure_csv` and `params$newhybrids_csv` exist on disk. You can safely knit Steps 1–2 first, run external `STRUCTURE` and `NewHybrids` analyses on the Vermilion/Sunset samples, and re-knit once those output CSVs are in place.
+
+```{r check_post_clustering, eval=!post_clustering_ready, echo=FALSE}
+message("PAUSE: STRUCTURE and/or NewHybrids output files not found yet. Skipping Steps 3–5.")
+```
+
+```{r step3_merge_genetic_results, eval=post_clustering_ready}
+# 1. Use Rubias results from Step 2 (re-standardizing column names to match CSV format)
+rubias <- rf_most_likely_repunit_GTseq_data %>%
+  rename(
+    Raw.Reads = `Raw Reads`,
+    On.Target.Reads = `On-Target Reads`,
+    X..On.Target = `% On-Target`,
+    X..GT = `% GT`
+  ) %>%
+  select(-any_of(c("mixture_collection", "rep_pofz", "PofZ", "log_likelihood")))
+
+# 2. Read STRUCTURE K=2 (Vermilion / Sunset) results
+structure <- read.csv(params$structure_csv)
+colnames(structure) <- c("individual", "% K1", "% K2")
+
+# Cross-check IDs between Rubias and STRUCTURE (excluding Canary and Bocaccio)
+in_struct_not_rubias <- structure %>% filter(!individual %in% rubias$sample_ID)
+in_rubias_not_struct <- rubias %>%
+  filter(!sample_ID %in% structure$individual) %>%
+  filter(!str_detect(sample_ID, "-CN-|-BC-"))
+
+if (nrow(in_struct_not_rubias) > 0 || nrow(in_rubias_not_struct) > 0) {
+  message("ID mismatch detected between Rubias and STRUCTURE. Inspect `in_struct_not_rubias` and `in_rubias_not_struct`.")
+}
+
+# 3. Read NewHybrids results (retaining non-pure classes)
+new_hybs <- read.csv(params$newhybrids_csv) %>%
+  filter(!hybridclass %in% c("PV", "PS")) %>%
+  select(individuals, hybridclass) %>%
+  mutate(individuals = gsub("_", "-", individuals))
+
+# 4. Merge all three genetic datasets & compute missing loci percentage dynamically
+merged_genetics <- rubias %>%
+  left_join(structure, by = c("sample_ID" = "individual")) %>%
+  left_join(new_hybs, by = c("sample_ID" = "individuals")) %>%
+  mutate(
+    total_loci = n_miss_loci + n_non_miss_loci,
+    missing_loci = round((n_miss_loci / total_loci) * 100, digits = 1)
+  ) %>%
+  select(-total_loci)
+
+# Export combined genetic assignments
+safe_write_csv(
+  merged_genetics,
+  sprintf("metadata/structure_newhyb_rubias_results_%s.csv", params$run_tag)
+)
+
+# Nullify species/collection calls for samples with a Rubias Z-flag
+merged_genetics_clean <- merged_genetics %>%
+  mutate(
+    repunit = if_else(as.logical(Z_flag), NA_character_, repunit),
+    collection = if_else(as.logical(Z_flag), NA_character_, collection)
+  ) %>%
+  select(On.Target.Reads, X..GT, sample_ID, repunit, collection, `% K1`, `% K2`, hybridclass)
+```
+
+---
+
+# Step 4: Reconcile Master Metadata, Apply QA/QC Notes, & Audit ID Discrepancies
+
+```{r step4_reconcile_metadata, eval=post_clustering_ready}
+# Load master metadata sheet before deduplicating `meta`
+input_meta_path <- params$master_metadata_xlsx %||%
+  params$input_metadata_xlsx %||%
+  params$metadata_xlsx %||%
+  "metadata/H&L-WCGBTS Combined_Vermilion RF Finclip Metadata_SK_052926_AW.xlsx"
+
+cols_to_refresh <- c(
+  "repunit", "collection", "% K1", "% K2", "hybridclass",
+  "On.Target.Reads", "X..GT", "Genetic.ID.Call"
+)
+
+meta <- read_excel(input_meta_path) %>%
+  select(-any_of(cols_to_refresh))
+note_tag <- params$note_date_tag %||%
+  params$note_tag %||%
+  "AW 06/26"
+
+discrepancies_out <- params$discrepancies_csv %||%
+  params$discrepancies_out_csv %||%
+  "metadata/metadata_fieldID_geneticID_discrepancies_061826.csv"
+
+updated_meta_out <- params$updated_metadata_xlsx %||%
+  params$output_metadata_xlsx %||%
+  "metadata/H&L-WCGBTS Combined_Vermilion RF Finclip Metadata_SK_061826_AW.xlsx"
+
+# 1. Ensure `merged_allthree` is loaded and strip any empty ("") or "X" row-name columns
+if (!exists("merged_allthree")) {
+  merged_csv_path <- params$merged_results_csv %||%
+    params$structure_newhyb_rubias_csv %||%
+    "./metadata/structure_newhyb_rubias_results_2026_06.csv"
+  
+  if (exists("merged_results")) {
+    merged_allthree <- merged_results
+  } else if (file.exists(merged_csv_path)) {
+    merged_allthree <- read.csv(merged_csv_path, check.names = FALSE)
+  } else {
+    stop("Could not find `merged_allthree` in memory or at: ", merged_csv_path)
+  }
+}
+
+merged_allthree <- merged_allthree[, !is.na(names(merged_allthree)) & names(merged_allthree) != "" & names(merged_allthree) != "X", drop = FALSE]
+
+# 2. Create `merged_allthree_subsetted` FIRST
+merged_allthree_subsetted <- merged_allthree %>%
+  select(
+    any_of(c(
+      "On.Target.Reads", "X..GT", "sample_ID", "Plate",
+      "repunit", "collection", "% K1", "% K2", "hybridclass", "Z_flag"
+    ))
+  )
+
+# 3. NOW deduplicate `merged_allthree_subsetted` (keep highest On.Target.Reads if re-genotyped)
+dup_genetic_ids <- merged_allthree_subsetted %>%
+  count(sample_ID) %>%
+  filter(n > 1) %>%
+  pull(sample_ID)
+
+if (length(dup_genetic_ids) > 0) {
+  message(
+    "Deduplicating ", length(dup_genetic_ids),
+    " sample_ID(s) in genetic results (keeping highest On.Target.Reads): ",
+    paste(head(dup_genetic_ids, 10), collapse = ", ")
+  )
+  merged_allthree_subsetted <- merged_allthree_subsetted %>%
+    arrange(desc(On.Target.Reads)) %>%
+    distinct(sample_ID, .keep_all = TRUE)
+}
+
+
+
+
+# 4. Deduplicate input metadata Excel sheet on Specimen.Num before joining
+dup_meta_ids <- meta %>%
+  count(Specimen.Num) %>%
+  filter(n > 1) %>%
+  pull(Specimen.Num)
+
+if (length(dup_meta_ids) > 0) {
+  warning(
+    "Found ", length(dup_meta_ids),
+    " duplicate Specimen.Num(s) in input metadata Excel sheet (keeping first row): ",
+    paste(head(dup_meta_ids, 10), collapse = ", ")
+  )
+  meta <- meta %>%
+    distinct(Specimen.Num, .keep_all = TRUE)
+}
+
+# 5. Full join metadata with refreshed genetic calls
+meta_all <- full_join(
+  meta,
+  merged_allthree_subsetted,
+  by = c("Specimen.Num" = "sample_ID")
+)
+
+# 6. Helper to cleanly append notes without creating literal "NA" strings or duplicate rows
+append_note <- function(existing_note, new_note) {
+  clean_existing <- str_trim(replace_na(as.character(existing_note), ""))
+  clean_existing <- str_trim(gsub("\\bNA\\b", "", clean_existing))
+  case_when(
+    clean_existing == "" ~ new_note,
+    str_detect(clean_existing, fixed(new_note)) ~ clean_existing,
+    TRUE ~ paste(clean_existing, new_note)
+  )
+}
+
+# 7. Identify current-year failed sequencing & Z-flagged samples
+failed_current_ids <- failed_samples %>%
+  filter(Plate %in% current_year_plates) %>%
+  pull(sample_ID)
+
+z_flag_current_ids <- merged_allthree %>%
+  filter(Plate %in% current_year_plates, Z_flag == TRUE) %>%
+  pull(sample_ID)
+
+
+meta_all <- meta_all %>%
+  mutate(
+    Notes = if_else(
+      Specimen.Num %in% z_flag_current_ids,
+      append_note(Notes, paste0(note_tag, ": Z-flag is true, species ID not called")),
+      Notes
+    ),
+    Notes = if_else(
+      Specimen.Num %in% failed_current_ids,
+      append_note(Notes, paste0(note_tag, ": sample was below sequencing threshold, removed prior to rubias call")),
+      Notes
+    )
+  )
+
+# 8. QA/QC check on ungenotyped metadata rows (excluding known exceptions)
+check_blanks <- meta_all %>%
+  filter(is.na(On.Target.Reads)) %>%
+  filter(
+    !str_detect(replace_na(Notes, ""), "ALL HL147 samples"),
+    !str_detect(replace_na(Notes, ""), "sample was below sequencing threshold"),
+    !str_detect(replace_na(Notes, ""), "ALL 2014 TRAWL CLIPS LOST"),
+    !str_detect(replace_na(Field.ID, ""), "Blue|Bocaccio")
+  )
+
+message("Unexplained metadata rows without On.Target.Reads: ", nrow(check_blanks))
+
+# 9. Reconcile Field.ID vs. Genetic.ID.Call (preserving raw Field.ID & logging discrepancies)
+meta_all <- meta_all %>%
+  mutate(
+    Field.ID.Clean = case_when(
+      str_detect(Field.ID, regex("vermilion|sunset", ignore_case = TRUE)) ~ "Vermilion/Sunset Rockfish",
+      str_detect(Field.ID, regex("canary", ignore_case = TRUE)) ~ "Canary Rockfish",
+      str_detect(Field.ID, regex("bocaccio", ignore_case = TRUE)) ~ "Bocaccio",
+      str_detect(Field.ID, regex("rougheye|blackspotted", ignore_case = TRUE)) ~ "Rougheye/Blackspotted",
+      TRUE ~ Field.ID
+    ),
+    Genetic.ID.Call = case_when(
+      repunit == "bocaccio" ~ "Bocaccio",
+      repunit == "canary" ~ "Canary Rockfish",
+      repunit == "rebs" ~ "Rougheye/Blackspotted",
+      repunit %in% c("vermilion", "sunset") ~ "Vermilion/Sunset Rockfish",
+      TRUE ~ NA_character_
+    ),
+    has_discrepancy = !is.na(Field.ID.Clean) &
+      !is.na(Genetic.ID.Call) &
+      Field.ID.Clean != Genetic.ID.Call,
+    Notes = if_else(
+      has_discrepancy,
+      append_note(
+        Notes,
+        paste0(
+          note_tag, ": originally ID'd in the field as ", Field.ID,
+          ", gtseq ID'd as ", Genetic.ID.Call
+        )
+      ),
+      Notes
+    )
+  )
+
+discrepancies <- meta_all %>%
+  filter(has_discrepancy) %>%
+  select(-Field.ID.Clean, -has_discrepancy)
+
+safe_write_csv(discrepancies, discrepancies_out)
+
+# 10. Final integrity check & export master metadata workbook
+meta_final <- meta_all %>%
+  select(-Field.ID.Clean, -has_discrepancy, -any_of(c("Plate", "Z_flag"))) %>%
+  arrange(Specimen.Num)
+
+stopifnot(nrow(meta_final) == n_distinct(meta_final$Specimen.Num))
+
+safe_write_xlsx(meta_final, updated_meta_out)
+```
+
+---
+
+# Step 5: Spatial Distribution Map (Vermilion vs. Sunset Rockfish)
+
+```{r step5_spatial_map, eval=post_clustering_ready, fig.width=8, fig.height=6}
+world <- ne_countries(scale = "large", returnclass = "sf")
+states_map <- sf::st_as_sf(maps::map("state", plot = FALSE, fill = TRUE))
+
+# Optional EEZ shapefile load (if needed for downstream figure customization)
+eez_path <- file.path(params$eez_shapefile_dir, params$eez_shapefile_name)
+if (file.exists(eez_path)) {
+  eez.usa <- st_read(dsn = params$eez_shapefile_dir, layer = file_path_sans_ext(params$eez_shapefile_name), quiet = TRUE)
+}
+
+plot_data <- meta_final %>%
+  filter(repunit %in% c("vermilion", "sunset"), !is.na(LonDD.v2), !is.na(LatDD)) %>%
+  mutate(repunit = factor(repunit, levels = c("vermilion", "sunset")))
+
+ggplot() +
+  geom_sf(data = world, fill = "grey85", color = "grey70") +
+  geom_sf(data = states_map, fill = NA, color = "grey50") +
+  geom_point(data = plot_data, aes(x = LonDD.v2, y = LatDD, color = repunit), alpha = 0.7, size = 1.5) +
+  facet_wrap(~repunit) +
+  coord_sf(xlim = c(-125.57, -115), ylim = c(30, 48.84), expand = FALSE) +
+  scale_x_continuous(breaks = c(-124, -120, -116)) +
+  theme_bw() +
+  theme(
+    strip.background = element_blank(),
+    legend.position = "none",
+    strip.text.x = element_text(size = 12, hjust = 0, face = "bold"),
+    axis.title = element_blank()
+  )
+```
